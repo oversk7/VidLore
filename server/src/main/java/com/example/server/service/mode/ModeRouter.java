@@ -4,13 +4,13 @@ import com.example.server.dto.AnalysisMode;
 import com.example.server.dto.ModeClassification;
 import com.example.server.dto.RouteDecision;
 import com.example.server.utils.DeepSeekUtils;
-import org.redisson.api.RRateLimiter;
-import org.redisson.api.RateIntervalUnit;
-import org.redisson.api.RateType;
-import org.redisson.api.RedissonClient;
+import com.example.server.service.ratelimit.TokenBucketLimiter;
+import com.example.server.service.ratelimit.TokenBucketLimiter.Bucket;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+
+import java.time.Duration;
 
 /**
  * 意图路由器:把用户的自然语言分析目标交给 LLM,归类到某个具体的 {@link AnalysisMode}。
@@ -31,15 +31,18 @@ import org.springframework.stereotype.Service;
 public class ModeRouter {
 
     private static final Logger log = LoggerFactory.getLogger(ModeRouter.class);
-    private static final int USER_ROUTES_PER_MINUTE = 10;
-    private static final int GLOBAL_ROUTES_PER_MINUTE = 60;
+    // 用户桶：最多攒 10 次，每 6 秒补 1 次；全局桶：最多 60 次，每秒补 1 次。
+    private static final int USER_BUCKET_CAPACITY = 10;
+    private static final Duration USER_REFILL_EVERY = Duration.ofSeconds(6);
+    private static final int GLOBAL_BUCKET_CAPACITY = 60;
+    private static final Duration GLOBAL_REFILL_EVERY = Duration.ofSeconds(1);
 
     private final DeepSeekUtils deepSeekUtils;
-    private final RedissonClient redissonClient;
+    private final TokenBucketLimiter rateLimiter;
 
-    public ModeRouter(DeepSeekUtils deepSeekUtils, RedissonClient redissonClient) {
+    public ModeRouter(DeepSeekUtils deepSeekUtils, TokenBucketLimiter rateLimiter) {
         this.deepSeekUtils = deepSeekUtils;
-        this.redissonClient = redissonClient;
+        this.rateLimiter = rateLimiter;
     }
 
     /**
@@ -78,16 +81,10 @@ public class ModeRouter {
     private boolean tryAcquireQuota(Long userId) {
         if (userId == null) return false;
         try {
-            RRateLimiter userLimiter = redissonClient.getRateLimiter(
-                    "limit:ai:route:user:" + userId);
-            userLimiter.trySetRate(
-                    RateType.OVERALL, USER_ROUTES_PER_MINUTE, 1, RateIntervalUnit.MINUTES);
-            if (!userLimiter.tryAcquire()) return false;
-
-            RRateLimiter globalLimiter = redissonClient.getRateLimiter("limit:ai:route:global");
-            globalLimiter.trySetRate(
-                    RateType.OVERALL, GLOBAL_ROUTES_PER_MINUTE, 1, RateIntervalUnit.MINUTES);
-            return globalLimiter.tryAcquire();
+            return rateLimiter.tryAcquire(
+                    new Bucket("limit:ai:route:user:" + userId, USER_BUCKET_CAPACITY, USER_REFILL_EVERY),
+                    new Bucket("limit:ai:route:global", GLOBAL_BUCKET_CAPACITY, GLOBAL_REFILL_EVERY))
+                    .allowed();
         } catch (RuntimeException e) {
             log.warn("自动意图路由限流器不可用,回退 GENERAL。userId={}", userId, e);
             return false;

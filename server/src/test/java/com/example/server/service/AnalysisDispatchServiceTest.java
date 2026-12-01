@@ -4,8 +4,7 @@ import com.example.server.dto.*;
 import com.example.server.entity.MediaFile;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.junit.jupiter.api.Test;
-import org.redisson.api.RRateLimiter;
-import org.redisson.api.RedissonClient;
+import com.example.server.service.ratelimit.TokenBucketLimiter;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
@@ -27,15 +26,14 @@ class AnalysisDispatchServiceTest {
         when(values.setIfAbsent(anyString(), anyString(), any(Duration.class)))
                 .thenAnswer(call -> active.putIfAbsent(call.getArgument(0), call.getArgument(1)) == null);
         when(redis.hasKey(anyString())).thenAnswer(call -> active.containsKey(call.getArgument(0)));
-        RedissonClient redisson = mock(RedissonClient.class);
-        RRateLimiter limiter = mock(RRateLimiter.class);
-        when(redisson.getRateLimiter(anyString())).thenReturn(limiter);
-        when(limiter.tryAcquire()).thenReturn(true);
+        TokenBucketLimiter limiter = mock(TokenBucketLimiter.class);
+        when(limiter.tryAcquire(any(TokenBucketLimiter.Bucket[].class)))
+                .thenReturn(new TokenBucketLimiter.Result(true, Duration.ZERO));
         MediaService media = mock(MediaService.class);
         when(media.contentHash(anyLong())).thenReturn("a".repeat(32));
         RocketMQTemplate mq = mock(RocketMQTemplate.class);
         AnalysisDispatchService dispatch = new AnalysisDispatchService(mock(AiService.class), media, redis,
-                mq, redisson, mock(TaskEventService.class), "analysis");
+                mq, limiter, mock(TaskEventService.class), "analysis");
         MediaFile first = new MediaFile(); first.setId(7L); first.setUserId(1L);
         MediaFile second = new MediaFile(); second.setId(8L); second.setUserId(2L);
 

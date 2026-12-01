@@ -8,12 +8,10 @@ import com.example.server.dto.TaskStatus;
 import com.example.server.dto.TaskStage;
 import com.example.server.entity.MediaFile;
 import com.example.server.exception.BusinessException;
+import com.example.server.service.ratelimit.TokenBucketLimiter;
+import com.example.server.service.ratelimit.TokenBucketLimiter.Bucket;
 import com.example.server.utils.AnalysisTaskKeys;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
-import org.redisson.api.RRateLimiter;
-import org.redisson.api.RateIntervalUnit;
-import org.redisson.api.RateType;
-import org.redisson.api.RedissonClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,15 +24,18 @@ import java.time.Duration;
 public class AnalysisDispatchService {
 
     private static final Logger log = LoggerFactory.getLogger(AnalysisDispatchService.class);
-    private static final int USER_REQUESTS_PER_MINUTE = 5;
-    private static final int GLOBAL_REQUESTS_PER_MINUTE = 30;
+    // 用户桶：最多攒 5 次，每 12 秒补 1 次（平均每分钟 5 次）；全局桶：最多 30 次，每 2 秒补 1 次。
+    private static final int USER_BUCKET_CAPACITY = 5;
+    private static final Duration USER_REFILL_EVERY = Duration.ofSeconds(12);
+    private static final int GLOBAL_BUCKET_CAPACITY = 30;
+    private static final Duration GLOBAL_REFILL_EVERY = Duration.ofSeconds(2);
     private static final Duration ACTIVE_TTL = Duration.ofHours(6);
 
     private final AiService aiService;
     private final MediaService mediaService;
     private final StringRedisTemplate redisTemplate;
     private final RocketMQTemplate rocketMQTemplate;
-    private final RedissonClient redissonClient;
+    private final TokenBucketLimiter rateLimiter;
     private final TaskEventService taskEventService;
     private final String analysisTopic;
 
@@ -42,7 +43,7 @@ public class AnalysisDispatchService {
                                    MediaService mediaService,
                                    StringRedisTemplate redisTemplate,
                                    RocketMQTemplate rocketMQTemplate,
-                                   RedissonClient redissonClient,
+                                   TokenBucketLimiter rateLimiter,
                                    TaskEventService taskEventService,
                                    @Value("${rocketmq.topic.video-analysis:video-analysis-topic}")
                                    String analysisTopic) {
@@ -50,7 +51,7 @@ public class AnalysisDispatchService {
         this.mediaService = mediaService;
         this.redisTemplate = redisTemplate;
         this.rocketMQTemplate = rocketMQTemplate;
-        this.redissonClient = redissonClient;
+        this.rateLimiter = rateLimiter;
         this.taskEventService = taskEventService;
         this.analysisTopic = analysisTopic;
     }
@@ -74,7 +75,7 @@ public class AnalysisDispatchService {
         if (!Boolean.TRUE.equals(accepted)) return SubmissionResult.DUPLICATE;
 
         try {
-            if (!tryAcquireQuota(mediaFile.getUserId())) {
+            if (!tryAcquireQuota(mediaFile.getUserId()).allowed()) {
                 redisTemplate.delete(activeKey);
                 return SubmissionResult.RATE_LIMITED;
             }
@@ -116,8 +117,11 @@ public class AnalysisDispatchService {
      */
     public void requireAiQuota(Long userId) {
         try {
-            if (!tryAcquireQuota(userId)) {
-                throw new BusinessException(ErrorCode.RATE_LIMITED, "AI 请求过于频繁，请稍后再试");
+            TokenBucketLimiter.Result quota = tryAcquireQuota(userId);
+            if (!quota.allowed()) {
+                long seconds = Math.max(1, (quota.retryAfter().toMillis() + 999) / 1000);
+                throw new BusinessException(ErrorCode.RATE_LIMITED,
+                        "AI 请求过于频繁，请约 " + seconds + " 秒后再试");
             }
         } catch (BusinessException e) {
             throw e;
@@ -127,15 +131,11 @@ public class AnalysisDispatchService {
         }
     }
 
-    private boolean tryAcquireQuota(Long userId) {
-        RRateLimiter userLimiter = redissonClient.getRateLimiter("limit:ai:user:" + userId);
-        userLimiter.trySetRate(RateType.OVERALL, USER_REQUESTS_PER_MINUTE, 1, RateIntervalUnit.MINUTES);
-        if (!userLimiter.tryAcquire()) return false;
-
-        RRateLimiter globalLimiter = redissonClient.getRateLimiter("limit:ai:global");
-        globalLimiter.trySetRate(
-                RateType.OVERALL, GLOBAL_REQUESTS_PER_MINUTE, 1, RateIntervalUnit.MINUTES);
-        return globalLimiter.tryAcquire();
+    /** 用户桶和全局桶在同一段 Lua 里判断，两个都有令牌才一起扣。Redis 异常向上抛，由调用方拒绝请求。 */
+    private TokenBucketLimiter.Result tryAcquireQuota(Long userId) {
+        return rateLimiter.tryAcquire(
+                new Bucket("limit:ai:user:" + userId, USER_BUCKET_CAPACITY, USER_REFILL_EVERY),
+                new Bucket("limit:ai:global", GLOBAL_BUCKET_CAPACITY, GLOBAL_REFILL_EVERY));
     }
 
     private String contentHash(Long mediaId) {
